@@ -22,7 +22,51 @@ ZONE = ZoneInfo('Asia/Hong_Kong')
 API_BASE = os.environ.get('LARK_API_BASE', 'https://open.larksuite.com').rstrip('/')
 BASE_TOKEN = os.environ.get('LARK_BASE_TOKEN', 'YlTbbBVZZaq108siuW0j0wr1pib')
 TABLE_ID = os.environ.get('LARK_TABLE_ID', 'tblGQXAfqrwj0Hyb')
+MEMBERS_BASE_TOKEN = os.environ.get('LARK_MEMBERS_BASE_TOKEN', 'KQyobRokdafb4osaccIjbUNtpXe')
+MEMBERS_TABLE_ID = os.environ.get('LARK_MEMBERS_TABLE_ID', 'tbl6GLMT1tZGFC1b')
 CALENDAR_ID = os.environ.get('LARK_CALENDAR_ID', 'feishu.cn_uQvUqBsRsCgPKvTQNreVUa@group.calendar.feishu.cn')
+
+
+def normalize_itsc(value) -> str:
+    return extract_text(value).strip().lower().split('@')[0].strip()
+
+
+def extract_user_ids(value) -> list[str]:
+    if not value:
+        return []
+    items = value if isinstance(value, list) else [value]
+    out = []
+    for item in items:
+        if isinstance(item, dict):
+            uid = str(item.get('id') or item.get('open_id') or '').strip()
+            if uid:
+                out.append(uid)
+        elif isinstance(item, str) and item.strip():
+            out.append(item.strip())
+    return out
+
+
+def extract_departments(value) -> list[str]:
+    if not value:
+        return []
+    if isinstance(value, list):
+        return [extract_text(x) for x in value if extract_text(x)]
+    t = extract_text(value)
+    return [p.strip() for p in t.replace('，', ',').replace('、', ',').split(',') if p.strip()]
+
+
+def fetch_table_records(api: 'LarkAPI', base_token: str, table_id: str) -> list[dict]:
+    items, page_token = [], ''
+    while True:
+        params = {'page_size': 500}
+        if page_token:
+            params['page_token'] = page_token
+        d = api.req('GET', f'/open-apis/bitable/v1/apps/{base_token}/tables/{table_id}/records', params=params)
+        items.extend(d.get('items') or [])
+        if not d.get('has_more') or not d.get('page_token'):
+            break
+        page_token = d['page_token']
+    return items
 
 
 def member_key(name: str) -> str:
@@ -159,23 +203,40 @@ def main():
         raise FileNotFoundError(f'Missing {INDEX_PATH}')
 
     api = LarkAPI(app_id, app_secret)
-    items, page_token = [], ''
-    while True:
-        params = {'page_size': 500}
-        if page_token:
-            params['page_token'] = page_token
-        d = api.req('GET', f'/open-apis/bitable/v1/apps/{BASE_TOKEN}/tables/{TABLE_ID}/records', params=params)
-        items.extend(d.get('items') or [])
-        if not d.get('has_more') or not d.get('page_token'):
-            break
-        page_token = d['page_token']
+    by_itsc, by_user = {}, {}
+    if MEMBERS_BASE_TOKEN and MEMBERS_TABLE_ID:
+        try:
+            for row in fetch_table_records(api, MEMBERS_BASE_TOKEN, MEMBERS_TABLE_ID):
+                mf = row.get('fields') or {}
+                mname = extract_text(mf.get('成员名'))
+                if not mname:
+                    continue
+                info = {'name': mname, 'departments': extract_departments(mf.get('部门'))}
+                mitsc = normalize_itsc(mf.get('ITSC账号'))
+                if mitsc:
+                    by_itsc[mitsc] = info
+                for uid in extract_user_ids(mf.get('账号')):
+                    by_user[uid] = info
+        except RuntimeError as err:
+            print(f'Warning: failed to read members table ({err}); falling back to form fields.')
+
+    items = fetch_table_records(api, BASE_TOKEN, TABLE_ID)
 
     approved = []
     for item in items:
         rid = str(item.get('record_id') or '')
         f = item.get('fields') or {}
-        name = extract_text(f.get('姓名'))
-        dept = extract_text(f.get('部门')) or '未匹配部门'
+        itsc = normalize_itsc(f.get('ITSC账号') or f.get('姓名'))
+        matched = by_itsc.get(itsc)
+        if not matched:
+            for uid in extract_user_ids(f.get('申请人')):
+                if uid in by_user:
+                    matched = by_user[uid]
+                    break
+        name = (matched['name'] if matched else '') or extract_text(f.get('姓名')) or itsc
+        form_dept = extract_text(f.get('部门'))
+        depts = (matched['departments'] if matched and matched.get('departments') else []) or ([form_dept] if form_dept else [])
+        dept = ' / '.join(depts) if depts else '未匹配部门'
         status = extract_text(f.get('审批状态'))
         leave = parse_bitable_date(f.get('离校日期'))
         back = parse_bitable_date(f.get('返校日期'))
