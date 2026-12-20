@@ -81,7 +81,7 @@ def parse_bitable_date(value) -> str:
     text = str(value).strip()
     if text.isdigit():
         return datetime.fromtimestamp(int(text) / 1000.0, tz=timezone.utc).astimezone(ZONE).date().isoformat()
-    return date.fromisoformat(text.replace('/', '-').split()[0]).isoformat()
+    return date.fromisoformat(text.replace('/', '-').split('T')[0].split()[0]).isoformat()
 
 
 def extract_text(value) -> str:
